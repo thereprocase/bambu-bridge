@@ -14,7 +14,7 @@ import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import aiomqtt
 import pytest
@@ -31,6 +31,7 @@ from bambu_bridge.pairing import PairingStore, identity
 from bambu_bridge.protocol.camera import build_auth_packet
 from bambu_bridge.protocol.ftps import FtpsTransfer, _ImplicitFTP_TLS
 from bambu_bridge.service.events import Event, EventBus
+from bambu_bridge.service.maintenance_motion import MaintenanceMotion
 from bambu_bridge.service.printer import PrinterService
 from bambu_bridge.skip_objects import RunLog
 from tests.conftest import ACCESS_CODE
@@ -44,6 +45,23 @@ def tls():
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE  # isolated loopback fixture only
     return context
+
+
+def bare_service(gateway):
+    """A real PrinterService's wire methods, without a hardware transport.
+
+    ``send_raw`` asks the maintenance tracker about every envelope it publishes, and
+    starting or stopping a print counts as movement, so the tracker and the objects
+    it invalidates must exist. Neither is under test here.
+    """
+    service = PrinterService.__new__(PrinterService)
+    service.command_guard = gateway.guard_inbox_command
+    service._mqtt = SimpleNamespace(publish=AsyncMock())
+    service.run_log = RunLog()
+    service.maintenance_motion = MaintenanceMotion()
+    service.maintenance_hold = MagicMock()
+    service.bus = MagicMock()
+    return service
 
 
 @pytest.fixture
@@ -631,11 +649,7 @@ async def test_common_service_gate_serializes_native_and_app_starts(gateway):
     await gateway.close()
     gateway.app.state.settings.bridge_native_durable_inbox = True
     await gateway.start()
-    # Exercise the real service wire methods, without a hardware transport.
-    service = PrinterService.__new__(PrinterService)
-    service.command_guard = gateway.guard_inbox_command
-    service._mqtt = SimpleNamespace(publish=AsyncMock())
-    service.run_log = RunLog()
+    service = bare_service(gateway)
     command = {
         "print": {
             "command": "project_file",
@@ -748,10 +762,7 @@ async def test_managed_job_reserves_before_upload_and_cancel_blocks_dispatch(gat
     await gateway.close()
     gateway.app.state.settings.bridge_native_durable_inbox = True
     await gateway.start()
-    service = PrinterService.__new__(PrinterService)
-    service.command_guard = gateway.guard_inbox_command
-    service._mqtt = SimpleNamespace(publish=AsyncMock())
-    service.run_log = RunLog()
+    service = bare_service(gateway)
     cancelled = asyncio.Event()
     async with gateway.guard_managed_job(cancelled):
         assert gateway.inbox.status()[0]["start_state"] == "reserved"
@@ -779,10 +790,7 @@ async def test_managed_job_stops_its_running_print(gateway):
     await gateway.close()
     gateway.app.state.settings.bridge_native_durable_inbox = True
     await gateway.start()
-    service = PrinterService.__new__(PrinterService)
-    service.command_guard = gateway.guard_inbox_command
-    service._mqtt = SimpleNamespace(publish=AsyncMock())
-    service.run_log = RunLog()
+    service = bare_service(gateway)
     live = gateway.service().native_snapshot()["print"]
     async with gateway.guard_managed_job(asyncio.Event()):
         await service.send_command(
@@ -811,10 +819,7 @@ async def test_restore_during_managed_job_keeps_its_stop(gateway):
     gateway.app.state.settings.bridge_native_durable_inbox = True
     await gateway.start()
     backup = create_backup(gateway.inbox, gateway.store.directory, SERIAL)
-    service = PrinterService.__new__(PrinterService)
-    service.command_guard = gateway.guard_inbox_command
-    service._mqtt = SimpleNamespace(publish=AsyncMock())
-    service.run_log = RunLog()
+    service = bare_service(gateway)
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(native_gateway=gateway)))
     async with gateway.guard_managed_job(asyncio.Event()):
         await service.send_command("print", "project_file", url="file:///sdcard/m.gcode.3mf")
@@ -831,7 +836,6 @@ async def test_restore_during_managed_job_keeps_its_stop(gateway):
 async def test_managed_job_freezes_accounting_from_its_uploaded_bytes(gateway):
     import hashlib
 
-    from bambu_bridge.skip_objects import RunLog
     from bambu_bridge.spool_assignments import AssignmentSnapshot, SpoolAssignment
     from bambu_bridge.spoolman import ProviderSpool
     from tests.test_shadow_accounting import archive
@@ -864,10 +868,7 @@ async def test_managed_job_freezes_accounting_from_its_uploaded_bytes(gateway):
     content = archive(
         [("Metadata/plate_1.gcode", "; filament used [g] = 2.5\nM83\nT0\nG1 E10")]
     ).getvalue()
-    service = PrinterService.__new__(PrinterService)
-    service.command_guard = gateway.guard_inbox_command
-    service._mqtt = SimpleNamespace(publish=AsyncMock())
-    service.run_log = RunLog()
+    service = bare_service(gateway)
     start = {
         "url": "file:///sdcard/managed.3mf",
         "param": "Metadata/plate_1.gcode",
